@@ -148,13 +148,13 @@ def evaluate_repair(
     print(f"Saved {output} (original, damaged, mean cat, and PCA).")
 
 
-def additional_pca_scores(
+def pca_repair_values(
     originals: np.ndarray,
     pca: PCA,
     low: np.ndarray,
     step: np.ndarray,
     observed: np.ndarray | None,
-) -> tuple[float, float]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     components = pca.components_[:128]
     if observed is None:
         luma = np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -175,6 +175,13 @@ def additional_pca_scores(
     payload = np.clip(np.rint((coefficients - low[:128]) / step[:128]), 0, 255).astype(np.uint8)
     decoded = payload * step[:128] + low[:128]
     repaired = (decoded @ target_basis + mean_fill).clip(0, 1)
+    return target, mean_fill, repaired
+
+
+def additional_pca_scores(
+    originals: np.ndarray, pca: PCA, low: np.ndarray, step: np.ndarray, observed: np.ndarray | None
+) -> tuple[float, float]:
+    target, mean_fill, repaired = pca_repair_values(originals, pca, low, step, observed)
     return (
         mean_psnr(np.mean((target - mean_fill) ** 2, axis=1)),
         mean_psnr(np.mean((target - repaired) ** 2, axis=1)),
@@ -302,13 +309,7 @@ def evaluate_jpeg(
         sizes = np.empty(len(originals), dtype=np.int64)
         errors = np.empty(len(originals), dtype=np.float32)
         for index, original in enumerate(originals):
-            rgb = np.rint(original.reshape(64, 64, 3) * 255).astype(np.uint8)
-            with BytesIO() as jpeg_file:
-                Image.fromarray(rgb).save(jpeg_file, format="JPEG", quality=quality, optimize=True)
-                sizes[index] = jpeg_file.tell()
-                jpeg_file.seek(0)
-                with Image.open(jpeg_file) as image:
-                    reconstructed = np.asarray(image.convert("RGB"), dtype=np.float32).ravel() / 255
+            sizes[index], reconstructed = jpeg_round_trip(original, quality)
             errors[index] = np.mean((original - reconstructed) ** 2)
 
         size, psnr = float(np.mean(sizes)), mean_psnr(errors)
@@ -389,6 +390,164 @@ def save_compression_curve(
     print(f"Saved {output}.")
 
 
+def recognition_sample(test: list[Path]) -> tuple[np.ndarray, np.ndarray]:
+    indices = np.sort(np.random.default_rng(42).choice(len(test), 128, replace=False))
+    return indices, load_images([test[index] for index in indices])
+
+
+def evaluate_pca_recognition(train: list[Path], test: list[Path]) -> None:
+    from src.recognition import CatRecognizer
+
+    recognizer = CatRecognizer()
+    indices, originals = recognition_sample(test)
+    pca, low, step = fit_pca(load_images(train))
+    scores = pca.transform(originals)
+    payloads = np.clip(np.rint((scores - low) / step), 0, 255).astype(np.uint8)
+
+    reference = recognizer.count_recognized(originals)
+    print(f"Originals | Top-5 recognition {reference}/{len(originals)} ({reference / len(originals):.2%})", flush=True)
+
+    def report(name: str, pixels: np.ndarray) -> None:
+        hits = recognizer.count_recognized(pixels)
+        print(
+            f"{name} | Top-5 recognition {hits}/{len(pixels)} ({hits / len(pixels):.2%}) "
+            f"| Change {(hits - reference) / len(pixels) * 100:+.2f} percentage points",
+            flush=True,
+        )
+
+    for budget in COMPRESSION_BUDGETS:
+        decoded = payloads[:, :budget] * step[:budget] + low[:budget]
+        reconstructed = (decoded @ pca.components_[:budget] + pca.mean_).clip(0, 1)
+        report(f"PCA compression {budget} bytes", reconstructed)
+
+    for name, region in REPAIR_REGIONS.items():
+        observed = np.ones((64, 64), dtype=bool)
+        observed[region] = False
+        _, _, filled = pca_repair_values(originals, pca, low, step, observed)
+        reconstructed = originals.copy()
+        reconstructed[:, ~np.repeat(observed.ravel(), 3)] = filled
+        report(f"PCA repair {name}", reconstructed)
+
+    reconstructed = originals.copy()
+    for group, observed in block_mask_groups(len(test)):
+        rows = np.flatnonzero(np.isin(indices, group))
+        if rows.size:
+            _, _, filled = pca_repair_values(originals[rows], pca, low, step, observed)
+            columns = np.flatnonzero(~np.repeat(observed.ravel(), 3))
+            reconstructed[np.ix_(rows, columns)] = filled
+    report("PCA repair random blocks", reconstructed)
+    _, _, reconstructed = pca_repair_values(originals, pca, low, step, None)
+    report("PCA repair grayscale", reconstructed)
+
+
+def jpeg_round_trip(original: np.ndarray, quality: int) -> tuple[int, np.ndarray]:
+    rgb = np.rint(original.reshape(64, 64, 3) * 255).astype(np.uint8)
+    with BytesIO() as jpeg_file:
+        Image.fromarray(rgb).save(jpeg_file, format="JPEG", quality=quality, optimize=True)
+        size = jpeg_file.tell()
+        jpeg_file.seek(0)
+        with Image.open(jpeg_file) as image:
+            reconstructed = np.asarray(image.convert("RGB"), dtype=np.float32).ravel() / 255
+    return size, reconstructed
+
+
+def evaluate_model_recognition(
+    training: np.ndarray, validation: np.ndarray, test: list[Path]
+) -> None:
+    from src.autoencoder import train_autoencoder, train_mixed_repair
+    from src.recognition import CatRecognizer, reconstruct_with_autoencoder
+
+    recognizer = CatRecognizer()
+    compression_models = [
+        train_autoencoder(training, validation, epochs=10, output=None, seed=seed)
+        for seed in (42, 43, 44)
+    ]
+    repair_models = train_mixed_repair(training, validation, REPAIR_REGIONS)
+
+    indices, originals = recognition_sample(test)
+    reference = recognizer.count_recognized(originals)
+    print(f"Originals | Top-5 recognition {reference}/{len(originals)} ({reference / len(originals):.2%})", flush=True)
+
+    def report(name: str, hits: list[int]) -> None:
+        rates = np.asarray(hits) / len(originals) * 100
+        change = rates.mean() - reference / len(originals) * 100
+        spread = f" ± {rates.std(ddof=1):.2f}" if len(hits) > 1 else ""
+        print(f"{name} | Top-5 recognition {rates.mean():.2f}{spread}% | "
+              f"Change {change:+.2f} percentage points | Counts {hits}", flush=True)
+
+    for quality in (1, 10, 25, 50, 75, 95):
+        sizes, pixels = zip(*(jpeg_round_trip(image, quality) for image in originals))
+        report(f"JPEG quality {quality} ({np.mean(sizes):.1f} mean bytes)", [recognizer.count_recognized(np.stack(pixels))])
+
+    report("Compression autoencoder (128 bytes)", [
+        recognizer.count_recognized(reconstruct_with_autoencoder(model, originals))
+        for model in compression_models
+    ])
+
+    for name, region in REPAIR_REGIONS.items():
+        observed = np.ones((64, 64), dtype=bool)
+        observed[region] = False
+        report(f"Repair autoencoder {name}", [
+            recognizer.count_recognized(reconstruct_with_autoencoder(model, originals, repair=True, observed=observed))
+            for model in repair_models
+        ])
+
+    block_hits = []
+    for model in repair_models:
+        reconstructed = np.empty_like(originals)
+        for group, observed in block_mask_groups(len(test)):
+            rows = np.flatnonzero(np.isin(indices, group))
+            if rows.size:
+                reconstructed[rows] = reconstruct_with_autoencoder(
+                    model, originals[rows], repair=True, observed=observed
+                )
+        block_hits.append(recognizer.count_recognized(reconstructed))
+    report("Repair autoencoder random blocks", block_hits)
+    report("Repair autoencoder grayscale", [
+        recognizer.count_recognized(reconstruct_with_autoencoder(model, originals, repair=True))
+        for model in repair_models
+    ])
+
+
+def evaluate_cat_detection(
+    training: np.ndarray, validation: np.ndarray, test: list[Path]
+) -> None:
+    from sklearn.metrics import roc_auc_score
+
+    from src.detection import (
+        autoencoder_errors, detection_model, detection_model_directory, load_noncats, nearest_neighbor_errors,
+        save_detection_figure, show_detection_results,
+    )
+
+    noncats = load_noncats()
+    cat_count = 1000
+    indices = np.random.default_rng(42).choice(len(test), cat_count, replace=False)
+    images = np.concatenate((load_images([test[index] for index in indices]), noncats))
+    labels = np.arange(len(images)) >= cat_count
+    cache = detection_model_directory(training, validation)
+    pca, low, step = fit_pca(training)
+    show_detection_results(labels, "Mean cat", np.mean((images - pca.mean_) ** 2, axis=1))
+    show_detection_results(labels, "Nearest neighbor", nearest_neighbor_errors(training, images))
+    scores = pca.transform(images)
+    payloads = np.clip(np.rint((scores - low) / step), 0, 255).astype(np.uint8)
+
+    for budget in COMPRESSION_BUDGETS:
+        decoded = payloads[:, :budget] * step[:budget] + low[:budget]
+        reconstruction = (decoded @ pca.components_[:budget] + pca.mean_).clip(0, 1)
+        pca_errors = np.mean((images - reconstruction) ** 2, axis=1)
+        show_detection_results(labels, f"PCA {budget} bytes", pca_errors)
+
+        runs = []
+        for seed in (42, 43, 44):
+            model = detection_model(training, validation, cache, budget, seed)
+            runs.append(autoencoder_errors(model, images, budget))
+        aucs = [roc_auc_score(labels, errors) for errors in runs]
+        print(f"Autoencoder {budget} bytes | Cat-versus-non-cat AUROC "
+              f"{np.mean(aucs):.3f} ± {np.std(aucs, ddof=1):.3f}", flush=True)
+        if budget == 128:
+            save_detection_figure(images, cat_count, pca.mean_, pca.components_, pca_errors, runs[0])
+
+
 def main() -> None:
     parser = ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
@@ -399,22 +558,53 @@ def main() -> None:
     mode.add_argument("--train-mixed-repair", action="store_true")
     mode.add_argument("--evaluate-repair-baselines", action="store_true")
     mode.add_argument("--evaluate-compression", action="store_true")
+    mode.add_argument("--evaluate-recognition", action="store_true")
+    mode.add_argument("--evaluate-pca-recognition", action="store_true")
+    mode.add_argument("--evaluate-model-recognition", action="store_true")
+    mode.add_argument("--evaluate-cat-detection", action="store_true")
     args = parser.parse_args()
     paths = sorted(Path("data/cats").glob("*.jpg"))
     if len(paths) < 400:
         raise SystemExit("Expected the cat-face dataset in data/cats/. See data/README.md.")
 
-    if args.evaluate_repair_baselines or args.train_mixed_repair or args.evaluate_compression:
+    corrected_split = any((
+        args.evaluate_repair_baselines, args.train_mixed_repair, args.evaluate_compression,
+        args.evaluate_recognition, args.evaluate_pca_recognition, args.evaluate_model_recognition,
+        args.evaluate_cat_detection,
+    ))
+    if corrected_split:
         paths = unique_images(paths)
     development, test = train_test_split(paths, test_size=0.2, random_state=42)
     train, validation = train_test_split(development, test_size=0.1, random_state=42)
+    if args.evaluate_pca_recognition:
+        evaluate_pca_recognition(train, test)
+        return
+
+    if args.evaluate_recognition:
+        from src.recognition import CatRecognizer
+
+        recognizer = CatRecognizer()
+        test_pixels = load_images(test)
+        print(f"Scoring {len(test):,} original test images using {recognizer.device}.", flush=True)
+        hits = recognizer.count_recognized(test_pixels)
+        print(f"Originals | ResNet-50 top-5 domestic-cat recognition: {hits / len(test):.2%} ({hits:,}/{len(test):,})")
+        return
+
     originals = load_images(validation)
-    if args.evaluate_repair_baselines or args.train_mixed_repair or args.evaluate_compression:
+    if corrected_split:
         print(
             f"Exact-pixel deduplicated split: {len(train):,} training, "
             f"{len(validation):,} validation, and {len(test):,} test images.",
             flush=True,
         )
+    if args.evaluate_cat_detection:
+        evaluate_cat_detection(load_images(train), originals, test)
+        return
+
+    if args.evaluate_model_recognition:
+        evaluate_model_recognition(load_images(train), originals, test)
+        return
+
     if args.evaluate_compression:
         evaluate_compression(load_images(train), originals, test)
         return
