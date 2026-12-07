@@ -1,6 +1,7 @@
 """Preview the cat-face dataset and evaluate PCA and JPEG compression."""
 
 from argparse import ArgumentParser
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from random import Random
@@ -11,7 +12,15 @@ from sklearn.decomposition import PCA
 from sklearn.model_selection import train_test_split
 
 
-CENTER_HOLE = slice(24, 40)
+COMPRESSION_BUDGETS = (32, 64, 128, 256)
+
+CENTER_HOLE = (slice(24, 40), slice(24, 40))
+LEFT_HALF_HOLE = (slice(None), slice(0, 32))
+REPAIR_REGIONS = {
+    "center-square": CENTER_HOLE,
+    "left-half": LEFT_HALF_HOLE,
+    "right-half": (slice(None), slice(32, 64)),
+}
 
 
 def save_sample_grid(paths: list[Path]) -> None:
@@ -43,18 +52,25 @@ def mean_psnr(errors: np.ndarray) -> float:
         return float(np.mean(-10 * np.log10(errors)))
 
 
-def evaluate_pca(train: list[Path], originals: np.ndarray) -> None:
-    budgets = (32, 64, 128, 256)
-    training_pixels = np.empty((len(train), 64 * 64 * 3), dtype=np.float32)
-    for index, path in enumerate(train):
-        training_pixels[index] = load_pixels(path)
+def load_images(paths: list[Path]) -> np.ndarray:
+    pixels = np.empty((len(paths), 64 * 64 * 3), dtype=np.float32)
+    for index, path in enumerate(paths):
+        pixels[index] = load_pixels(path)
+    return pixels
 
-    pca = PCA(n_components=max(budgets), svd_solver="randomized", random_state=42)
+
+def fit_pca(training_pixels: np.ndarray) -> tuple[PCA, np.ndarray, np.ndarray]:
+    pca = PCA(n_components=256, svd_solver="randomized", random_state=42)
     training_scores = pca.fit_transform(training_pixels)
-    del training_pixels
     low = training_scores.min(axis=0)
     step = (training_scores.max(axis=0) - low) / 255
     step[step == 0] = 1
+    return pca, low, step
+
+
+def evaluate_pca(train: list[Path], originals: np.ndarray) -> None:
+    budgets = COMPRESSION_BUDGETS
+    pca, low, step = fit_pca(load_images(train))
     scores = pca.transform(originals)
     encoded = np.clip(np.rint((scores - low) / step), 0, 255).astype(np.uint8)
 
@@ -74,14 +90,22 @@ def evaluate_pca(train: list[Path], originals: np.ndarray) -> None:
     output = Path("figures/pca-validation-reconstructions.png")
     comparison.resize((comparison.width * 2, 128), Image.Resampling.NEAREST).save(output)
     print(f"Saved {output} (original, then 32, 64, 128, and 256 bytes).")
-    evaluate_center_repair(originals, pca, low, step)
+    evaluate_repair(originals, pca, low, step, CENTER_HOLE, "center-square")
+    evaluate_repair(originals, pca, low, step, LEFT_HALF_HOLE, "left-half")
 
 
-def evaluate_center_repair(
-    originals: np.ndarray, pca: PCA, low: np.ndarray, step: np.ndarray
+def evaluate_repair(
+    originals: np.ndarray,
+    pca: PCA,
+    low: np.ndarray,
+    step: np.ndarray,
+    region: tuple[slice, slice],
+    mask_name: str,
+    *,
+    split: str = "validation",
 ) -> None:
     hole = np.zeros((64, 64, 3), dtype=bool)
-    hole[CENTER_HOLE, CENTER_HOLE] = True
+    hole[region] = True
     hole = hole.ravel()
     visible = ~hole
     components = pca.components_[:128]
@@ -100,10 +124,13 @@ def evaluate_center_repair(
     target = originals[:, hole]
     mean_fill = np.broadcast_to(pca.mean_[hole], target.shape)
     pca_fill = (decoded @ components[:, hole] + pca.mean_[hole]).clip(0, 1)
-    print(f"Center-square repair on {len(originals):,} validation images (16 × 16 hole).")
+    print(f"{mask_name.capitalize()} repair on {len(originals):,} {split} images.")
     for name, filled in (("Mean cat", mean_fill), ("PCA", pca_fill)):
         errors = np.mean((target - filled) ** 2, axis=1)
         print(f"{name} | Mean masked-region PSNR {mean_psnr(errors):.2f} dB")
+
+    if split == "test":
+        return
 
     grid = Image.new("RGB", (256, 256))
     for row, original in enumerate(originals[:4]):
@@ -116,13 +143,161 @@ def evaluate_center_repair(
             rgb = np.rint(pixels.reshape(64, 64, 3) * 255).astype(np.uint8)
             grid.paste(Image.fromarray(rgb), (column * 64, row * 64))
 
-    output = Path("figures/center-square-repair.png")
+    output = Path("figures") / f"{mask_name}-repair.png"
     grid.resize((512, 512), Image.Resampling.NEAREST).save(output)
     print(f"Saved {output} (original, damaged, mean cat, and PCA).")
 
 
-def evaluate_jpeg(originals: np.ndarray) -> None:
-    print(f"JPEG evaluated on the same {len(originals):,} validation images.")
+def additional_pca_scores(
+    originals: np.ndarray,
+    pca: PCA,
+    low: np.ndarray,
+    step: np.ndarray,
+    observed: np.ndarray | None,
+) -> tuple[float, float]:
+    components = pca.components_[:128]
+    if observed is None:
+        luma = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        basis = components.reshape(128, -1, 3) @ luma
+        residuals = (originals - pca.mean_).reshape(len(originals), -1, 3) @ luma
+        target, mean_fill, target_basis = originals, pca.mean_, components
+    else:
+        visible = np.repeat(observed.ravel(), 3)
+        basis = components[:, visible]
+        residuals = originals[:, visible] - pca.mean_[visible]
+        target = originals[:, ~visible]
+        mean_fill = pca.mean_[~visible]
+        target_basis = components[:, ~visible]
+
+    ridge = basis @ basis.T
+    ridge.flat[:: ridge.shape[0] + 1] += 0.01
+    coefficients = np.linalg.solve(ridge, (residuals @ basis.T).T).T
+    payload = np.clip(np.rint((coefficients - low[:128]) / step[:128]), 0, 255).astype(np.uint8)
+    decoded = payload * step[:128] + low[:128]
+    repaired = (decoded @ target_basis + mean_fill).clip(0, 1)
+    return (
+        mean_psnr(np.mean((target - mean_fill) ** 2, axis=1)),
+        mean_psnr(np.mean((target - repaired) ** 2, axis=1)),
+    )
+
+
+def block_mask_groups(count: int):
+    rng = np.random.default_rng(2026)
+    groups = np.array_split(rng.permutation(count), 16)
+    for group in groups:
+        layout = np.ones((8, 8), dtype=bool)
+        layout.flat[rng.choice(64, size=16, replace=False)] = False
+        yield group, layout.repeat(8, axis=0).repeat(8, axis=1)
+
+
+def evaluate_additional_damage(
+    test_pixels: np.ndarray, pca: PCA, low: np.ndarray, step: np.ndarray, models: list
+) -> None:
+    from src.autoencoder import score_additional_damage
+
+    block_scores = []
+    group_sizes = []
+    for group, visible in block_mask_groups(len(test_pixels)):
+        pixels = test_pixels[group]
+        baselines = additional_pca_scores(pixels, pca, low, step, visible)
+        autoencoders = [score_additional_damage(model, pixels, visible) for model in models]
+        block_scores.append((*baselines, *autoencoders))
+        group_sizes.append(len(group))
+
+    grayscale_baselines = additional_pca_scores(test_pixels, pca, low, step, None)
+    grayscale_models = [score_additional_damage(model, test_pixels, None) for model in models]
+    for name, scores in (
+        ("Random blocks", np.average(block_scores, axis=0, weights=group_sizes)),
+        ("Grayscale", (*grayscale_baselines, *grayscale_models)),
+    ):
+        mean_cat, pca_score, *values = scores
+        print(f"{name} | Mean cat {mean_cat:.2f} dB | PCA {pca_score:.2f} dB | "
+              f"Autoencoder {np.mean(values):.2f} ± {np.std(values, ddof=1):.2f} dB")
+
+
+def nearest_neighbor_psnr(
+    training: np.ndarray, test: np.ndarray, observed: np.ndarray | None
+) -> float:
+    if observed is None:
+        luma = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        references = training.reshape(len(training), -1, 3) @ luma
+        queries = test.reshape(len(test), -1, 3) @ luma
+        target = slice(None)
+    else:
+        visible = np.repeat(observed.ravel(), 3)
+        references = np.ascontiguousarray(training[:, visible])
+        queries = np.ascontiguousarray(test[:, visible])
+        target = ~visible
+
+    reference_norms = np.einsum("ij,ij->i", references, references)
+    errors = np.empty(len(test), dtype=np.float32)
+    for start in range(0, len(test), 128):
+        rows = slice(start, start + 128)
+        distances = queries[rows] @ references.T
+        distances *= -2
+        distances += reference_norms
+        nearest = distances.argmin(axis=1)
+        errors[rows] = np.mean((test[rows, target] - training[nearest][:, target]) ** 2, axis=1)
+    return mean_psnr(errors)
+
+
+def evaluate_repair_baselines(
+    training: np.ndarray, validation: np.ndarray, test_paths: list[Path]
+) -> None:
+    from src.autoencoder import score_additional_damage, train_autoencoder
+
+    models = [
+        train_autoencoder(training, validation, epochs=10, output=None, seed=seed)
+        for seed in (42, 43, 44)
+    ]
+    pca, low, step = fit_pca(training)
+    test = load_images(test_paths)
+    mean_face = pca.mean_
+
+    def scores(pixels: np.ndarray, observed: np.ndarray | None) -> list[float]:
+        mean_score, pca_score = additional_pca_scores(pixels, pca, low, step, observed)
+        return [
+            mean_score,
+            pca_score,
+            nearest_neighbor_psnr(training, pixels, observed),
+            *(score_additional_damage(model, pixels, observed, mean_face=mean_face) for model in models),
+        ]
+
+    def report(name: str, results: list[float] | np.ndarray) -> None:
+        mean_score, pca_score, nearest, *plain = results
+        print(f"{name} | Mean cat {mean_score:.2f} dB | PCA {pca_score:.2f} dB | "
+              f"Nearest neighbor {nearest:.2f} dB | "
+              f"Compression autoencoder {np.mean(plain):.2f} ± {np.std(plain, ddof=1):.2f} dB", flush=True)
+
+    for name, region in REPAIR_REGIONS.items():
+        observed = np.ones((64, 64), dtype=bool)
+        observed[region] = False
+        report(name, scores(test, observed))
+
+    block_scores, group_sizes = [], []
+    for group, observed in block_mask_groups(len(test)):
+        block_scores.append(scores(test[group], observed))
+        group_sizes.append(len(group))
+    report("Random blocks", np.average(block_scores, axis=0, weights=group_sizes))
+    report("Grayscale", scores(test, None))
+
+
+def unique_images(paths: list[Path]) -> list[Path]:
+    seen = set()
+    unique = []
+    for path in paths:
+        key = sha256(load_pixels(path)).digest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def evaluate_jpeg(
+    originals: np.ndarray, *, split: str = "validation"
+) -> list[tuple[float, float]]:
+    print(f"JPEG evaluated on the same {len(originals):,} {split} images.")
+    results = []
     for quality in (1, 10, 25, 50, 75, 95):
         sizes = np.empty(len(originals), dtype=np.int64)
         errors = np.empty(len(originals), dtype=np.float32)
@@ -136,10 +311,82 @@ def evaluate_jpeg(originals: np.ndarray) -> None:
                     reconstructed = np.asarray(image.convert("RGB"), dtype=np.float32).ravel() / 255
             errors[index] = np.mean((original - reconstructed) ** 2)
 
+        size, psnr = float(np.mean(sizes)), mean_psnr(errors)
+        results.append((size, psnr))
         print(
-            f"JPEG quality {quality:2} | Mean size {np.mean(sizes):7.1f} bytes per image "
-            f"| Mean validation PSNR {mean_psnr(errors):.2f} dB"
+            f"JPEG quality {quality:2} | Mean size {size:7.1f} bytes per image "
+            f"| Mean {split} PSNR {psnr:.2f} dB"
         )
+
+    return results
+
+
+def evaluate_compression(
+    training: np.ndarray, validation: np.ndarray, test_paths: list[Path]
+) -> None:
+    from src.autoencoder import image_batches, train_autoencoder, validate_autoencoder
+
+    models = {}
+    for budget in COMPRESSION_BUDGETS:
+        models[budget] = [
+            train_autoencoder(training, validation, epochs=10, output=None, seed=seed, budget=budget)
+            for seed in (42, 43, 44)
+        ]
+
+    pca, low, step = fit_pca(training)
+    test = load_images(test_paths)
+    batches = image_batches(test)
+    encoded = np.clip(np.rint((pca.transform(test) - low) / step), 0, 255).astype(np.uint8)
+    results = []
+    for budget, runs in models.items():
+        decoded = encoded[:, :budget] * step[:budget] + low[:budget]
+        reconstructed = (decoded @ pca.components_[:budget] + pca.mean_).clip(0, 1)
+        pca_score = mean_psnr(np.mean((test - reconstructed) ** 2, axis=1))
+        scores = []
+        for model in runs:
+            scored = (slice(None),) * 4
+            score, payload, _ = validate_autoencoder(
+                model, batches, next(model.parameters()).device, None, scored
+            )
+            if payload != budget:
+                raise RuntimeError(f"Expected a {budget}-byte payload, got {payload}.")
+            scores.append(score)
+        average, deviation = float(np.mean(scores)), float(np.std(scores, ddof=1))
+        results.append((budget, pca_score, average, deviation))
+        print(
+            f"{budget:3} bytes | Test PCA {pca_score:.2f} dB | "
+            f"Test autoencoder {average:.2f} ± {deviation:.2f} dB "
+            f"(seeds 42–44: {', '.join(f'{value:.2f}' for value in scores)})",
+            flush=True,
+        )
+
+    jpeg = evaluate_jpeg(test, split="test")
+    save_compression_curve(results, jpeg)
+
+
+def save_compression_curve(
+    results: list[tuple[int, float, float, float]],
+    jpeg: list[tuple[float, float]],
+) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    budget, pca_psnr, ae_psnr, ae_sd = zip(*results)
+    jpeg_size, jpeg_psnr = zip(*jpeg)
+    fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+    ax.plot(budget, pca_psnr, "o-", label="PCA")
+    ax.errorbar(budget, ae_psnr, yerr=ae_sd, fmt="s-", capsize=3, label="Autoencoder")
+    ax.plot(jpeg_size, jpeg_psnr, "^-", label="JPEG")
+    ax.set(xscale="log", xlabel="Bytes per image (log scale)", ylabel="Mean test PSNR (dB)")
+    ax.set_xticks((32, 64, 128, 256, 512, 1024, 2048), labels=("32", "64", "128", "256", "512", "1,024", "2,048"))
+    ax.grid(axis="y", alpha=0.25)
+    ax.legend()
+    output = Path("figures/compression-test-rate-quality.png")
+    output.parent.mkdir(exist_ok=True)
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+    print(f"Saved {output}.")
 
 
 def main() -> None:
@@ -148,28 +395,69 @@ def main() -> None:
     mode.add_argument("--autoencoder-pilot", action="store_true")
     mode.add_argument("--train-autoencoder", action="store_true")
     mode.add_argument("--train-center-repair", action="store_true")
+    mode.add_argument("--train-half-repair", action="store_true")
+    mode.add_argument("--train-mixed-repair", action="store_true")
+    mode.add_argument("--evaluate-repair-baselines", action="store_true")
+    mode.add_argument("--evaluate-compression", action="store_true")
     args = parser.parse_args()
     paths = sorted(Path("data/cats").glob("*.jpg"))
     if len(paths) < 400:
         raise SystemExit("Expected the cat-face dataset in data/cats/. See data/README.md.")
 
-    development, _ = train_test_split(paths, test_size=0.2, random_state=42)
+    if args.evaluate_repair_baselines or args.train_mixed_repair or args.evaluate_compression:
+        paths = unique_images(paths)
+    development, test = train_test_split(paths, test_size=0.2, random_state=42)
     train, validation = train_test_split(development, test_size=0.1, random_state=42)
-    originals = np.stack([load_pixels(path) for path in validation])
-    if args.autoencoder_pilot or args.train_autoencoder or args.train_center_repair:
+    originals = load_images(validation)
+    if args.evaluate_repair_baselines or args.train_mixed_repair or args.evaluate_compression:
+        print(
+            f"Exact-pixel deduplicated split: {len(train):,} training, "
+            f"{len(validation):,} validation, and {len(test):,} test images.",
+            flush=True,
+        )
+    if args.evaluate_compression:
+        evaluate_compression(load_images(train), originals, test)
+        return
+
+    if args.evaluate_repair_baselines:
+        evaluate_repair_baselines(load_images(train), originals, test)
+        return
+
+    if args.train_mixed_repair:
+        from src.autoencoder import image_batches, score_repair_regions, train_mixed_repair
+
+        training = load_images(train)
+        models = train_mixed_repair(training, originals, REPAIR_REGIONS)
+        pca, low, step = fit_pca(training)
+        del training
+        test_pixels = load_images(test)
+        for name, region in REPAIR_REGIONS.items():
+            evaluate_repair(test_pixels, pca, low, step, region, name, split="test")
+        test_batches = image_batches(test_pixels)
+        scores = [score_repair_regions(model, test_batches, REPAIR_REGIONS) for model in models]
+        for name in REPAIR_REGIONS:
+            values = [score[name] for score in scores]
+            print(f"Autoencoder {name} test PSNR: {np.mean(values):.2f} ± {np.std(values, ddof=1):.2f} dB "
+                  f"(mean ± sample SD, seeds 42–44; per-seed values: {', '.join(f'{v:.2f}' for v in values)}).")
+        evaluate_additional_damage(test_pixels, pca, low, step, models)
+        return
+    if any(vars(args).values()):
         from src.autoencoder import train_autoencoder
 
         training_paths = train[:1024] if args.autoencoder_pilot else train
-        training = np.empty((len(training_paths), originals.shape[1]), dtype=np.float32)
-        for index, path in enumerate(training_paths):
-            training[index] = load_pixels(path)
+        training = load_images(training_paths)
         epochs = 5 if args.autoencoder_pilot else 10
         filename = "autoencoder-128-byte-pilot.png" if args.autoencoder_pilot else "autoencoder-128-byte-validation.png"
+        hole = None
         if args.train_center_repair:
             filename = "autoencoder-center-repair.png"
+            hole = CENTER_HOLE
+        elif args.train_half_repair:
+            filename = "autoencoder-left-half-repair.png"
+            hole = LEFT_HALF_HOLE
         train_autoencoder(
             training, originals, epochs=epochs, output=Path("figures") / filename,
-            hole=CENTER_HOLE if args.train_center_repair else None,
+            hole=hole,
         )
         return
 
