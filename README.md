@@ -1,24 +1,27 @@
 # Eigencats
 
-Can a convolutional autoencoder compress and repair cat faces better than principal component analysis (PCA) at the same byte budget? On the deduplicated test split, PCA led at all four compression budgets, while the 128-byte mixed-mask autoencoder led on the center square and both missing halves.
+Can a convolutional autoencoder compress and repair cat faces better than principal component analysis (PCA) using the same number of bytes? After I removed duplicate images, PCA did better at all four compression sizes. The 128-byte mixed-mask autoencoder did better at filling in a missing center square or either half of a face.
 
 ## The question
 
-PCA represents an image as a weighted sum of common patterns learned from training faces. A convolutional autoencoder can learn nonlinear patterns that might help it recover missing features. I tested whether that helps more with repairing a face than with compressing a complete image. I also tested whether reconstruction error can distinguish domestic-cat faces from dogs and wildlife.
+PCA reconstructs a cat face by combining patterns it learns from the training images. I thought a convolutional autoencoder might do better because it can learn more complex relationships between facial features. I wanted to see whether that helped more with filling in missing parts of a face or with compressing the whole picture. I also tested whether the models made larger reconstruction errors on dogs and wildlife than on domestic cats.
 
 ## Data and methods
 
-The source contains 15,747 cropped 64 × 64 RGB cat faces with variation in pose, lighting, and framing. In the original split, 1,905 of 3,150 test images had an identical RGB image in training. I removed exact duplicates before splitting, leaving 9,303 distinct images. The corrected split contains 6,697 training, 745 validation, and 1,861 test images. The initial runs helped verify the pipeline, and the reported comparisons below use the corrected split. [Dataset source and download instructions](data/README.md)
+I started with 15,747 cropped 64 × 64 RGB cat faces with different poses, lighting, and framing. In my first split, 1,905 of the 3,150 test images (60.5%) had an identical copy in the training set. I removed exact duplicates before splitting the data again. That left 9,303 unique images, with 6,697 for training, 745 for validation, and 1,861 for testing. I used the early runs to check that the code worked. All the comparisons below use the new split. [Dataset source and download instructions](data/README.md)
 
-- **Compression.** PCA stores one quantized byte per coefficient. The convolutional autoencoder stores one quantized byte per bottleneck value. Both use budgets of 32, 64, 128, and 256 bytes and assume the decoder already has the trained model and quantization settings. JPEG sizes include the complete file and its headers.
-- **Repair.** I remove a 16 × 16 center square, either half of the face, or 16 randomly chosen 8 × 8 blocks. I also test grayscale colorization. Mean-cat fill uses the average training face, and nearest neighbor copies pixels from the closest training face based on the visible RGB pixels or luminance. PCA fits 128 coefficients from the observed pixels or luminance with a fixed ridge penalty of 0.01. The mixed-mask autoencoder receives a damaged image and a mask channel and learns to fill missing regions through a 128-byte bottleneck. The compression autoencoder receives mean-filled or grayscale images at repair time.
-- **Scoring.** I average per-image PSNR on the test set. Higher PSNR means lower pixel error. I score all pixels for compression and grayscale, and only the missing pixels for spatial repair. Each test image uses the same block mask across methods, drawn from 16 seeded masks that each cover 25% of the image.
+- **Compression.** I gave both models 32, 64, 128, or 256 bytes per image. PCA saves one weight for each pattern it uses. The autoencoder saves the values from its smallest layer, called the bottleneck. I rounded each weight or value to one of 256 levels so it fit in one byte. Both methods assume the decoder already has the trained model and knows how to convert the bytes back into values. For JPEG, I counted the whole file, including its headers.
+- **Repair.** I covered a 16 × 16 square in the center, hid the left or right half, or removed 16 randomly chosen 8 × 8 blocks. I also tested how well each method could add color back to a grayscale image.
+  - **Mean cat** fills missing pixels with the average training face. **Nearest neighbor** copies them from the training face that most closely matches the visible pixels or grayscale brightness.
+  - **PCA** estimates 128 weights from the visible pixels or brightness values using ridge regression with a fixed penalty of 0.01.
+  - The **mixed-mask autoencoder** learns to fill in missing areas using a 128-byte bottleneck. It receives the damaged image and a mask showing which pixels are missing. For the **compression autoencoder**, I filled the holes with pixels from the average cat or gave it the grayscale image for colorization.
+- **Scoring.** I calculated peak signal-to-noise ratio (PSNR) for each test image and averaged the scores. Higher PSNR means less pixel error. I scored the whole image for compression and colorization. When I covered part of a face, I scored only the missing pixels. For random blocks, I used 16 masks generated with a fixed random seed. Each covered 25% of the image, and every method got the same mask for a given cat.
 
 ## What I found
 
 ### Compression
 
-I trained three convolutional autoencoders per budget for ten epochs, selecting each checkpoint by mean validation PSNR. All methods were scored on the same 1,861 test images. Autoencoder results report the mean and sample standard deviation across seeds 42–44.
+For each compression size, I trained the autoencoder three times for ten epochs each, using random seeds 42–44. For each run, I kept the version with the highest average validation PSNR. I tested every method on the same 1,861 images. The autoencoder results show the mean and sample standard deviation across the three runs.
 
 | Bytes per image | PCA | Compression autoencoder |
 | ---: | ---: | ---: |
@@ -27,7 +30,9 @@ I trained three convolutional autoencoders per budget for ten epochs, selecting 
 | 128 | **22.76 dB** | 19.49 ± 0.15 dB |
 | 256 | **24.27 dB** | 20.06 ± 0.31 dB |
 
-PCA led at all four budgets, so the autoencoder missed the proposed compression criterion. One 32-byte seed scored 12.60 dB, while the other two scored 18.66 and 18.89 dB. The smallest JPEG setting averaged 348.4 bytes and scored 19.85 dB. JPEG quality 10 averaged 511.2 bytes for 24.40 dB, close to what PCA reached at 256 bytes.
+PCA scored higher at all four sizes, so the autoencoder fell short of my compression goal. At 128 bytes, PCA led by 3.27 dB. The 32-byte autoencoder results varied the most across runs. One run scored 12.60 dB, while the other two scored 18.66 and 18.89 dB.
+
+The smallest JPEG setting averaged 348.4 bytes and scored 19.85 dB. At quality 10, JPEG averaged 511.2 bytes and scored 24.40 dB, close to PCA’s score at 256 bytes.
 
 ![Mean held-out PSNR versus bytes for PCA, the convolutional autoencoder, and JPEG](figures/compression-test-rate-quality.png)
 
@@ -47,17 +52,19 @@ PCA led at all four budgets, so the autoencoder missed the proposed compression 
 | Random blocks | 12.69 dB | **19.13 dB** | 15.51 dB | 14.92 ± 0.12 dB | 17.57 ± 0.11 dB |
 | Grayscale input | 12.61 dB | **19.44 dB** | 15.56 dB | 19.33 ± 0.12 dB | 17.79 ± 0.25 dB |
 
-The mixed-mask autoencoder used seeds 42–44 and selected epochs 10, 9, and 10 on validation. Its scores show the mean and sample standard deviation across seeds. It beat PCA by 0.90 dB on the center square and by 2.79 and 2.78 dB on the left and right halves, meeting the proposed large-hole repair criterion. It also beat nearest neighbor on both halves. PCA led the random-block and grayscale cases with the ridge penalty fixed at 0.01.
+The mixed-mask autoencoder met my goal for repairing large gaps. It beat PCA by 0.90 dB on the center square, 2.79 dB on the left half, and 2.78 dB on the right half. It also beat nearest neighbor on both halves. PCA did best when the missing blocks were scattered across the face and when the task was to add color. I kept the PCA ridge penalty at 0.01 throughout.
+
+For the mixed-mask autoencoder, the best validation scores came at epochs 10, 9, and 10 for seeds 42–44, respectively. The table shows the mean and sample standard deviation across runs.
 
 ![Original cat face, center-masked input, and autoencoder repair from a pilot run](figures/autoencoder-center-repair.png)
 
-*Figure 3. This example shows the center-hole repair pipeline from the exploratory single-mask run on the original split.*
+*Figure 3. From left to right, the original cat, the image with its center covered, and the repaired image. This early run used the original split and an autoencoder trained only on center squares.*
 
 ### Recognition reference
 
-TorchVision's ImageNet-1K V2 ResNet-50 recognized 1,833 of the 1,861 original test images (98.50%). An image counts as recognized when one of five domestic-cat classes appears among its top five predictions. The 64 × 64 originals use the weights' standard preprocessing. This rate is the reference for measuring how much recognition survives compression and repair.
+I used TorchVision’s ResNet-50 with ImageNet-1K V2 weights to check whether the images still looked like cats to a classifier. I counted a match if any of five domestic-cat classes appeared in its top five predictions. With the standard preprocessing for these weights, ResNet-50 recognized 1,833 of the 1,861 original 64 × 64 test images (98.50%).
 
-For an exploratory paired PCA comparison, I randomly selected 128 images from the deduplicated test split using seed 42. ResNet-50 recognized 122 of those originals (95.31%). Each reconstruction was scored on the same 128 images.
+To compare the originals with their reconstructions, I randomly chose 128 test images from the new split using seed 42. ResNet-50 recognized 122 of those originals (95.31%). I used the same 128 cats for every comparison below.
 
 | PCA output | Top-5 domestic-cat recognition |
 | --- | ---: |
@@ -71,7 +78,7 @@ For an exploratory paired PCA comparison, I randomly selected 128 images from th
 | Random-block repair | 124/128 (96.88%) |
 | Grayscale colorization | 125/128 (97.66%) |
 
-PCA matched or exceeded the original recognition count in this sample. The largest difference was four images, so these results are descriptive.
+ResNet-50 recognized at least as many cats after each PCA reconstruction as it did in the originals. The biggest difference was just four images, so I wouldn’t conclude that PCA improves recognition from this sample alone.
 
 | JPEG quality | Mean file size | Top-5 domestic-cat recognition |
 | ---: | ---: | ---: |
@@ -91,11 +98,15 @@ PCA matched or exceeded the original recognition count in this sample. The large
 | Random-block repair | 69.53 ± 2.07% |
 | Grayscale colorization | 9.11 ± 4.30% |
 
-The compression autoencoder recognized 15 of 128 faces in each seed, compared with 124 of 128 for PCA at 128 bytes. The mixed-mask autoencoder led on large-hole PSNR, while PCA retained more top-five recognition on this sample. Autoencoder recognition was evaluated at 128 bytes.
+At 128 bytes, ResNet-50 recognized 124 of 128 PCA reconstructions and only 15 of 128 compression autoencoder reconstructions in each run. I tested autoencoder recognition only at 128 bytes.
+
+For large gaps, the mixed-mask autoencoder got closer to the original pixels, but ResNet-50 recognized more of the PCA repairs. For example, when the left half was missing, the mixed-mask autoencoder scored 15.58 dB compared with PCA’s 12.79 dB. Yet ResNet-50 recognized 80.73% of the mixed-mask repairs on average, compared with 98.44% for PCA.
 
 ### Cat-or-not detection
 
-I compared 1,000 cats from the deduplicated test split with 500 AFHQ dogs and 500 AFHQ wildlife faces. The training split contained only cat images. Higher reconstruction MSE was evidence for the non-cat class. The mean-cat and nearest-neighbor baselines used squared pixel distance to the mean training face and closest training face, respectively. [AFHQ source and sampling](data/README.md#afhq-for-cat-or-not-detection)
+I compared 1,000 cats from the new test split with 500 AFHQ dogs and 500 AFHQ wildlife faces. Since the models trained only on cats, I expected them to make larger errors on other animals. I used the mean squared error (MSE) between each image and its reconstruction to score how likely it was to be a non-cat. For the two baselines, I measured squared pixel distance to the average training face and the closest training face. [AFHQ source and sampling](data/README.md#afhq-for-cat-or-not-detection)
+
+AUROC measures how well these scores separate cats from other animals. A score of 0.5 means chance, and 1.0 means perfect separation.
 
 | Bytes per image | PCA AUROC | Compression autoencoder AUROC |
 | ---: | ---: | ---: |
@@ -104,7 +115,9 @@ I compared 1,000 cats from the deduplicated test split with 500 AFHQ dogs and 50
 | 128 | 0.853 | 0.795 ± 0.006 |
 | 256 | 0.838 | 0.810 ± 0.015 |
 
-Mean cat scored 0.492 AUROC and nearest neighbor scored 0.784. PCA exceeded the proposed 0.80 target at each budget. Autoencoder values are means and sample standard deviations across seeds 42–44. Cat and non-cat images came from different collections, so differences in cropping, resolution history, or image quality may contribute to the scores.
+PCA beat my 0.80 AUROC target at every size and did best at 64 bytes (0.859). Mean cat scored 0.492 and nearest neighbor scored 0.784. The autoencoder scores show the mean and sample standard deviation across seeds 42–44.
+
+One limitation is that the cats and the other animals came from different datasets. Differences in cropping, resizing, or image quality could have made the groups easier to tell apart.
 
 ![Mean cat, eight PCA components, reconstruction error histograms, and the three highest-error test cats](figures/cat-detection.png)
 
@@ -133,4 +146,4 @@ To recreate the exploratory center-square preview in Figure 3, run `python run.p
 
 ## AI use
 
-I used Codex for local setup, implementation, validation runs, and drafting this report. [AI usage log](AI_USAGE.md)
+I used Codex for local setup, implementation, validation runs, and creating outline for this report. [AI usage log](AI_USAGE.md)

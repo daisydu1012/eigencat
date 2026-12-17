@@ -4,13 +4,13 @@ I used OpenAI Codex to help set up, implement, and document Eigencats. I asked i
 
 ## Setup and first results
 
-I asked Codex to create a local Python 3.12 virtual environment, help me select the interpreter in VS Code, and prepare a preview of the 64 × 64 cat faces. I confirmed that my terminal pointed to the project interpreter, viewed the preview, and reproduced the initial PCA run myself. It printed a 128-byte payload and 21.00 dB PSNR for one validation image.
+I asked Codex set up a venv in VS Code, and prepare a preview of the 64 × 64 cat faces. I confirmed that my terminal pointed to the project interpreter, viewed the preview, and reproduced the initial PCA run myself. It printed a 128-byte payload and 21.00 dB PSNR for one validation image.
 
 ## Experiments and split correction
 
 I used Codex to implement the comparisons in my proposal and run them in stages. I questioned the poor first autoencoder reconstruction. We kept the small run as a check that quantized encoding and decoding worked, then trained on the full training subset and monitored validation PSNR.
 
-The nearest-neighbor baseline returned infinite mean PSNR on the original split. Codex audited the decoded RGB pixels and found identical training copies for 1,905 of the 3,150 test images. We removed exact duplicates before splitting and reran the main comparisons. I chose validation PSNR as the checkpoint selection criterion and used Codex to apply it. Codex also checked the payload sizes and verified the nearest-neighbor scores against a brute-force calculation on a small example.
+The nearest-neighbor baseline returned infinite mean PSNR on the original split. Codex audited the decoded RGB pixels and found identical training copies for 1,905 of the 3,150 test images. I asked codex to remove exact duplicates before splitting and reran the main comparisons. I chose validation PSNR as the checkpoint selection criterion and used Codex to apply it. Codex also checked the payload sizes and verified the nearest-neighbor scores against a brute-force calculation on a small example.
 
 ## Reporting decisions
 
