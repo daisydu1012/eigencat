@@ -322,6 +322,37 @@ def evaluate_jpeg(
     return results
 
 
+def save_reconstructions(training: np.ndarray, validation: np.ndarray, test: list[Path]) -> None:
+    import matplotlib.pyplot as plt
+    from src.detection import detection_model, detection_model_directory
+    from src.recognition import reconstruct_with_autoencoder
+
+    originals = load_images(test[:4])
+    pca, low, step = fit_pca(training)
+    encoded = np.clip(np.rint((pca.transform(originals) - low) / step), 0, 255).astype(np.uint8)
+    cache = detection_model_directory(training, validation)
+    columns = [("Original", originals)]
+    for budget in (32, 128, 256):
+        decoded = encoded[:, :budget] * step[:budget] + low[:budget]
+        restored = (decoded @ pca.components_[:budget] + pca.mean_).clip(0, 1)
+        model = detection_model(training, validation, cache, budget, seed=42)
+        columns.append((f"PCA\n{budget} bytes", restored))
+        columns.append((f"Autoencoder\n{budget} bytes", reconstruct_with_autoencoder(model, originals, budget=budget)))
+
+    fig, axes = plt.subplots(len(originals), len(columns), figsize=(12, 7.4))
+    fig.subplots_adjust(left=.01, right=.99, bottom=.01, top=.91, wspace=.04, hspace=.04)
+    for col, (title, images) in enumerate(columns):
+        axes[0, col].set_title(title, fontsize=12)
+        for ax, pixels in zip(axes[:, col], images):
+            ax.imshow(pixels.reshape(64, 64, 3), interpolation="nearest")
+            ax.set_axis_off()
+    output = Path("figures/compression-reconstructions.png")
+    output.parent.mkdir(exist_ok=True)
+    fig.savefig(output, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved {output}")
+
+
 def evaluate_compression(
     training: np.ndarray, validation: np.ndarray, test_paths: list[Path]
 ) -> None:
@@ -557,6 +588,7 @@ def main() -> None:
     mode.add_argument("--train-half-repair", action="store_true")
     mode.add_argument("--train-mixed-repair", action="store_true")
     mode.add_argument("--evaluate-repair-baselines", action="store_true")
+    mode.add_argument("--show-reconstructions", action="store_true")
     mode.add_argument("--evaluate-compression", action="store_true")
     mode.add_argument("--evaluate-recognition", action="store_true")
     mode.add_argument("--evaluate-pca-recognition", action="store_true")
@@ -570,7 +602,7 @@ def main() -> None:
     corrected_split = any((
         args.evaluate_repair_baselines, args.train_mixed_repair, args.evaluate_compression,
         args.evaluate_recognition, args.evaluate_pca_recognition, args.evaluate_model_recognition,
-        args.evaluate_cat_detection,
+        args.evaluate_cat_detection, args.show_reconstructions,
     ))
     if corrected_split:
         paths = unique_images(paths)
@@ -597,6 +629,10 @@ def main() -> None:
             f"{len(validation):,} validation, and {len(test):,} test images.",
             flush=True,
         )
+    if args.show_reconstructions:
+        save_reconstructions(load_images(train), originals, test)
+        return
+
     if args.evaluate_cat_detection:
         evaluate_cat_detection(load_images(train), originals, test)
         return

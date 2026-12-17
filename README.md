@@ -33,6 +33,10 @@ PCA led at all four budgets, so the autoencoder missed the proposed compression 
 
 *Figure 1. JPEG points use measured mean file sizes. Autoencoder error bars show one sample standard deviation across the three seeds.*
 
+![Four original test cats beside PCA and autoencoder reconstructions at 32, 128, and 256 bytes](figures/compression-reconstructions.png)
+
+*Figure 2. Each row follows one of the first four cats in the deduplicated test split. In the first row, the forehead stripes become clearer as PCA goes from 32 to 256 bytes. The autoencoder preserves the broad light and dark areas but blurs the stripes at all three budgets. The autoencoder examples use seed 42.*
+
 ### Repair
 
 | Damage | Mean cat | PCA | Nearest neighbor | Compression autoencoder | Mixed-mask autoencoder |
@@ -47,7 +51,7 @@ The mixed-mask autoencoder used seeds 42–44 and selected epochs 10, 9, and 10 
 
 ![Original cat face, center-masked input, and autoencoder repair from a pilot run](figures/autoencoder-center-repair.png)
 
-*Figure 2. This example shows the center-hole repair pipeline from the exploratory single-mask run on the original split.*
+*Figure 3. This example shows the center-hole repair pipeline from the exploratory single-mask run on the original split.*
 
 ### Recognition reference
 
@@ -104,7 +108,7 @@ Mean cat scored 0.492 AUROC and nearest neighbor scored 0.784. PCA exceeded the 
 
 ![Mean cat, eight PCA components, reconstruction error histograms, and the three highest-error test cats](figures/cat-detection.png)
 
-*Figure 3. Reconstruction errors at 128 bytes. The autoencoder histogram shows seed 42. The three cat images have the highest PCA reconstruction errors among the sampled test cats.*
+*Figure 4. Reconstruction errors at 128 bytes. The autoencoder histogram shows seed 42. The three cat images have the highest PCA reconstruction errors among the sampled test cats.*
 
 ## Reproduce the analysis
 
@@ -123,7 +127,9 @@ python run.py --evaluate-cat-detection
 
 The compression and detection commands write their figures to `figures/`. The recognition commands require [local ResNet-50 weights](data/README.md#optional-recognition-weights), and the detection command requires [AFHQ dog and wildlife images](data/README.md#afhq-for-cat-or-not-detection). The reported runs used the CPU.
 
-To recreate the exploratory center-square preview in Figure 2, run `python run.py --train-center-repair`. Running `python run.py` without arguments reproduces the exploratory PCA, JPEG, and baseline repair runs on the original split.
+Run `python run.py --show-reconstructions` to recreate Figure 2. This reuses cached compression models from the detection experiment or trains them if needed.
+
+To recreate the exploratory center-square preview in Figure 3, run `python run.py --train-center-repair`. Running `python run.py` without arguments reproduces the exploratory PCA, JPEG, and baseline repair runs on the original split.
 
 ## AI use
 

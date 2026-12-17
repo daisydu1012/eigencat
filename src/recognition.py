@@ -47,6 +47,7 @@ def reconstruct_with_autoencoder(
     model: torch.nn.Module,
     pixels: np.ndarray,
     *,
+    budget: int = 128,
     repair: bool = False,
     observed: np.ndarray | None = None,
 ) -> np.ndarray:
@@ -70,8 +71,8 @@ def reconstruct_with_autoencoder(
             inputs = encoder_input(images, mask)
 
         payload = (model.encoder(inputs) * 255).round().to(torch.uint8)
-        if payload[0].nbytes != 128:
-            raise RuntimeError("Recognition comparison expects a 128-byte autoencoder payload.")
+        if payload[0].nbytes != budget:
+            raise RuntimeError(f"Expected a {budget}-byte autoencoder payload.")
         reconstructed = model.decoder(payload.to(torch.float32) / 255)
         if repair and observed is not None:
             reconstructed = torch.where(mask.bool(), images, reconstructed)
